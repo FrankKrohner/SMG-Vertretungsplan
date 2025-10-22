@@ -47,6 +47,92 @@ if ($isMCP && isset($_GET['teacher']) && !empty($_GET['teacher'])) {
     $debugInfo[] = "MCP Override: Anzeige für Lehrer '$displayTeacherId' statt '$teacherId'";
 }
 
+function isTeacher($username) {
+    return ctype_upper(str_replace(['-', '_'], '', $username)) && strlen($username) <=  5;
+}
+
+function isStudent($username) {
+    return !isTeacher($username) && preg_match('/^[a-z]+\d+[a-z]+$/i', $username);
+}
+
+function extractClassFromUsername($username) {
+    if (preg_match('/(\d+[a-z]+)$/i', $username, $matches)) {
+        return strtoupper($matches[1]);
+    }
+    return null;
+}
+
+function isOberstufenClass($class) {
+    return in_array($class, ['11', '12', '13']);
+}
+
+function cleanSubjectName($subject) {
+    return preg_replace('/[0-9]/', '', $subject);
+}
+
+function loadOberstufenKurse($username) {
+    $url = 'https://smg-adlersberg.de/timedex/stammdaten/GPU015.txt';
+    $content = @file_get_contents($url);
+    if ($content === false) return [];
+
+    $courses = [];
+    $lines = explode("\n", $content);
+    foreach ($lines as $line) {
+        $parts = str_getcsv($line);
+        if (count($parts) >= 3) {
+            $student = trim($parts[0], '"');
+            $courseName = trim($parts[2], '"');
+            if (strtolower($student) === strtolower($username)) {
+                $courses[] = $courseName;
+            }
+        }
+    }
+    return $courses;
+}
+
+function loadKlassenmainData() {
+    $url = 'https://smg-adlersberg.de/koordination/KLASSENMAIN.php';
+    $content = @file_get_contents($url);
+    if ($content === false) return [];
+    return explode("\n", $content);
+}
+
+function getWahlfaecherForStudent($username, $klassenmainData) {
+    $class = extractClassFromUsername($username);
+    if (!$class) return [];
+
+    foreach ($klassenmainData as $line) {
+        $parts = explode(',', trim($line));
+        if (count($parts) < 5) continue;
+
+        $nachname = $parts[0];
+        $vorname = $parts[1];
+        $generatedUsername = preg_replace('/[aeiouäöüAEIOUÄÖÜ]/', '', strtolower($vorname . $nachname)) . strtolower($class);
+
+        if ($generatedUsername === strtolower($username)) {
+            return array_slice($parts, 4);
+        }
+    }
+    return [];
+}
+
+$isTeacherView = isTeacher($username);
+$isStudentView = isStudent($username);
+$studentClass = null;
+$studentCourses = [];
+$studentWahlfaecher = [];
+
+if ($isStudentView) {
+    $studentClass = extractClassFromUsername($username);
+    if (isOberstufenClass($studentClass)) {
+        $studentCourses = loadOberstufenKurse($username);
+    } else {
+        $klassenmainData = loadKlassenmainData();
+        $studentWahlfaecher = getWahlfaecherForStudent($username, $klassenmainData);
+    }
+    $displayTeacherId = $studentClass;
+}
+
 // NEUE Funktion: Nächsten Werktag ermitteln (Mo-Fr)
 function getNextWorkday($date) {
     $dayOfWeek = $date->format('N'); // 1=Montag, 7=Sonntag
@@ -955,10 +1041,64 @@ foreach ($alleVertretungen as $vertretungLine) {
             }
         }
         
+        if ($isStudentView) {
+            $matchesStudent = false;
+            if (isset($vertretung['class'])) {
+                $vertretungClass = $vertretung['class'];
+                if (isOberstufenClass($studentClass)) {
+                    if (isset($vertretung['subject'])) {
+                        $subject = $vertretung['subject'];
+                        foreach ($studentCourses as $course) {
+                            if (stripos($course, $subject) !== false || stripos($subject, $course) !== false) {
+                                $matchesStudent = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if ($vertretungClass === $studentClass) {
+                        $matchesStudent = true;
+                    }
+                    if (isset($vertretung['subject']) && isElectiveCourseSubject($vertretung['subject'])) {
+                        $matchesStudent = false;
+                        foreach ($studentWahlfaecher as $wahlfach) {
+                            if (stripos($wahlfach, $vertretung['subject']) !== false) {
+                                $matchesStudent = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!$matchesStudent) {
+                continue;
+            }
+            if (isset($vertretung['subject'])) {
+                $vertretung['subject'] = cleanSubjectName($vertretung['subject']);
+            }
+            if (isset($vertretung['newSubject'])) {
+                $vertretung['newSubject'] = cleanSubjectName($vertretung['newSubject']);
+            }
+            if (isset($vertretung['originalSubject'])) {
+                $vertretung['originalSubject'] = cleanSubjectName($vertretung['originalSubject']);
+            }
+        }
+
+        if ($isTeacherView && isset($vertretung['subject']) && strtoupper($vertretung['subject']) === 'X') {
+            continue;
+        }
+
         $vertretung['time'] = getStundenzeit($vertretung['hour']);
         $vertretung['id'] = count($tagesVertretungen) + 1;
         $tagesVertretungen[] = $vertretung;
     }
+}
+
+function isElectiveCourseSubject($subject) {
+    $electiveCourses = ['F', 'L', 'S', 'INF', 'SPM', 'SPJ', 'ER', 'KR', 'ET'];
+    $baseSubject = preg_replace('/\(\d+\)$/', '', $subject);
+    $baseSubject = preg_replace('/[0-9]/', '', $baseSubject);
+    return in_array(strtoupper($baseSubject), $electiveCourses);
 }
 
 // KORRIGIERT: Raumbuchungen hinzufügen, aber nur wenn die Stunde nicht entfällt
@@ -1243,21 +1383,37 @@ function getNextWorkdayDate($date, $direction = 1) {
                     $vertretung['originalSubject'] !== $vertretung['newSubject'] && 
                     !empty($vertretung['originalSubject']) && !empty($vertretung['newSubject']));
     
-    if ($istVerlegung): 
-      // VERLEGUNG: Zeige Klasse an der Position wo normalerweise der neue Raum steht
+    if ($istVerlegung):
       ?>
-      <?= htmlspecialchars($vertretung['class']) ?> • <?= htmlspecialchars($vertretung['time']) ?>
-    <?php else: 
-      // NORMALE VERTRETUNG: Bisherige Logik
-      ?>
-      <?php if (isset($vertretung['hasClassInfo']) && $vertretung['hasClassInfo'] && isset($vertretung['class']) && !empty($vertretung['class'])): ?>
-        <?= htmlspecialchars($vertretung['class']) ?> • 
-      <?php elseif (!isset($vertretung['hasClassInfo']) || $vertretung['hasClassInfo']): ?>
-        <?php if (isset($vertretung['class']) && !empty($vertretung['class'])): ?>
-          <?= htmlspecialchars($vertretung['class']) ?> • 
+      <?php if ($isStudentView): ?>
+        <?php if (isset($vertretung['substituteTeacher']) && !empty($vertretung['substituteTeacher'])): ?>
+          <?= htmlspecialchars($vertretung['substituteTeacher']) ?>
+        <?php elseif (isset($vertretung['originalTeacher']) && !empty($vertretung['originalTeacher'])): ?>
+          <?= htmlspecialchars($vertretung['originalTeacher']) ?>
         <?php endif; ?>
+       • <?= htmlspecialchars($vertretung['time']) ?>
+      <?php else: ?>
+        <?= htmlspecialchars($vertretung['class']) ?> • <?= htmlspecialchars($vertretung['time']) ?>
       <?php endif; ?>
-      <?= htmlspecialchars($vertretung['time']) ?>
+    <?php else:
+      ?>
+      <?php if ($isStudentView): ?>
+        <?php if (isset($vertretung['substituteTeacher']) && !empty($vertretung['substituteTeacher']) && $vertretung['type'] === 'substitution'): ?>
+          <?= htmlspecialchars($vertretung['substituteTeacher']) ?> •
+        <?php elseif (isset($vertretung['originalTeacher']) && !empty($vertretung['originalTeacher'])): ?>
+          <?= htmlspecialchars($vertretung['originalTeacher']) ?> •
+        <?php endif; ?>
+        <?= htmlspecialchars($vertretung['time']) ?>
+      <?php else: ?>
+        <?php if (isset($vertretung['hasClassInfo']) && $vertretung['hasClassInfo'] && isset($vertretung['class']) && !empty($vertretung['class'])): ?>
+          <?= htmlspecialchars($vertretung['class']) ?> •
+        <?php elseif (!isset($vertretung['hasClassInfo']) || $vertretung['hasClassInfo']): ?>
+          <?php if (isset($vertretung['class']) && !empty($vertretung['class'])): ?>
+            <?= htmlspecialchars($vertretung['class']) ?> •
+          <?php endif; ?>
+        <?php endif; ?>
+        <?= htmlspecialchars($vertretung['time']) ?>
+      <?php endif; ?>
     <?php endif; ?>
   </div>
                     <?php if (isset($vertretung['hasClassInfo']) && $vertretung['hasClassInfo'] && isset($vertretung['subject']) && !empty($vertretung['subject'])): ?>
